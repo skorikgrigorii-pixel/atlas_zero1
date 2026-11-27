@@ -151,6 +151,15 @@ class FFmpegMotionBuilder:
 
     def build(self, profile: MotionProfile) -> str:
         if not profile.enabled:
+            # Vertical short-form output must fill the complete 9:16 frame.
+            # Landscape documentary output preserves the existing contain/pad
+            # behaviour so the long-form RC2 pipeline is unchanged.
+            if self.height > self.width:
+                return (
+                    f"scale={self.width}:{self.height}:force_original_aspect_ratio=increase,"
+                    f"crop={self.width}:{self.height},"
+                    f"fps={self.fps},setsar=1,format=yuv420p"
+                )
             return (
                 f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
                 f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=black,"

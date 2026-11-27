@@ -1345,16 +1345,24 @@ class RenderEngineRC2:
             identity = self._asset_identity(clip)
             lineage = self._source_lineage_identity(clip)
 
+            # RC2 production policy:
+            #
+            # Stills/graphics require absolute physical uniqueness.
+            # Video source files may be reused when the timeline supplies
+            # distinct, non-overlapping source ranges. Source-range collision
+            # safety is validated separately.
+            is_video = str(clip.media_type or "").lower() == "video"
+
             repeated_asset = bool(
-                identity
-                and
-                identity in used_assets
+                (not is_video)
+                and identity
+                and identity in used_assets
             )
 
             repeated_lineage = bool(
-                lineage
-                and
-                lineage in used_source_lineages
+                (not is_video)
+                and lineage
+                and lineage in used_source_lineages
             )
 
             if repeated_asset or repeated_lineage:

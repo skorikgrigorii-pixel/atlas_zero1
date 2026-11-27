@@ -102,6 +102,146 @@ EVENT_LABELS: dict[str, tuple[str, ...]] = {
 }
 
 
+
+# ==================================================================
+# PHYSICAL CONTENT IDENTITY RC2
+#
+# These labels describe only observable physical content.
+# They MUST NOT contain screenplay intent, project relevance,
+# country-specific narrative meaning or scene identifiers.
+#
+# Story alignment remains a separate signal through project-specific
+# event/topic classification.
+# ==================================================================
+
+PHYSICAL_CONTENT_LABELS: dict[str, tuple[str, ...]] = {
+    "passport_or_identity_document": (
+        "a passport identity card visa document or official personal identification document",
+        "an immigration or residency document physically visible in the image",
+        "official identification paperwork with printed personal information",
+    ),
+    "government_or_public_building": (
+        "a government ministry parliament city hall courthouse or official public building",
+        "an institutional government building or public administration office",
+    ),
+    "school_or_education_facility": (
+        "a school university classroom lecture hall campus or educational institution",
+        "students studying inside a classroom or university facility",
+    ),
+    "hospital_or_healthcare_facility": (
+        "a hospital clinic medical office healthcare facility doctor or medical treatment setting",
+        "a healthcare environment with medical equipment or clinical staff",
+    ),
+    "bank_or_financial_service": (
+        "a bank branch financial service office ATM banking counter or financial institution",
+        "a physical banking environment or financial service facility",
+    ),
+    "office_or_workplace": (
+        "an office workplace coworking space business meeting or people working at desks",
+        "a professional work environment or business office",
+    ),
+    "supermarket_or_grocery_store": (
+        "a supermarket grocery store food market shelves shopping carts or retail groceries",
+        "an indoor grocery retail environment with food products for sale",
+    ),
+    "restaurant_or_cafe": (
+        "a restaurant cafe dining room food service venue tables or customers eating",
+        "a commercial restaurant or cafe interior or terrace",
+    ),
+    "residential_building": (
+        "an apartment building residential tower house condominium or residential neighborhood",
+        "homes or buildings clearly used for residential housing",
+    ),
+    "residential_interior": (
+        "the interior of an apartment house bedroom living room kitchen or residential property",
+        "an indoor residential living space",
+    ),
+    "city_street": (
+        "an urban street avenue sidewalk intersection or ordinary city street scene",
+        "people vehicles and buildings along a city street",
+    ),
+    "city_skyline": (
+        "a city skyline urban panorama aerial city view or dense urban landscape",
+        "a wide view of a city with many buildings",
+    ),
+    "public_square_or_plaza": (
+        "a public square plaza civic square pedestrian square or central urban plaza",
+        "an open public city square surrounded by buildings",
+    ),
+    "public_transport": (
+        "a bus metro subway train tram station or public transportation vehicle",
+        "people using public transit or a public transportation facility",
+    ),
+    "road_traffic": (
+        "cars buses motorcycles or trucks moving on an urban or intercity road",
+        "road traffic vehicles streets or highways",
+    ),
+    "airport_or_air_travel": (
+        "an airport terminal airplane runway boarding gate or commercial air travel scene",
+        "passengers or aircraft at an airport",
+    ),
+    "port_or_maritime_transport": (
+        "a seaport harbor ferry terminal cargo port ship or maritime transportation scene",
+        "boats ships or port infrastructure",
+    ),
+    "beach_or_coast": (
+        "a beach coastline ocean shore seaside cliffs or coastal landscape",
+        "a natural coastal scene beside the sea or ocean",
+    ),
+    "mountain_landscape": (
+        "mountains hills highlands valley or mountainous natural landscape",
+        "a natural mountain landscape",
+    ),
+    "forest_or_natural_landscape": (
+        "a forest jungle woodland river waterfall or natural green landscape",
+        "a predominantly natural landscape with vegetation",
+    ),
+    "agriculture_or_farmland": (
+        "farmland agricultural fields farm workers crops plantation or rural agriculture",
+        "a farming or agricultural landscape",
+    ),
+    "industrial_or_infrastructure": (
+        "an industrial facility factory construction site utility infrastructure or large engineering structure",
+        "industrial buildings machinery or infrastructure",
+    ),
+    "retail_or_commercial_street": (
+        "shops storefronts shopping district retail street market stalls or commercial businesses",
+        "a commercial urban area with visible stores or retail activity",
+    ),
+    "people_crowd": (
+        "a crowd of people pedestrians public gathering or many people in a public place",
+        "multiple people gathered or walking in a public environment",
+    ),
+    "individual_person": (
+        "a single person portrait interview subject or individual prominently visible",
+        "one person as the main visible subject",
+    ),
+    "document_or_paperwork": (
+        "printed documents paperwork forms certificates papers or official written material",
+        "paper documents physically visible in the image",
+    ),
+    "computer_or_digital_device": (
+        "a computer laptop smartphone screen electronic device or digital workstation",
+        "digital hardware or a computer device prominently visible",
+    ),
+    "food_or_consumer_goods": (
+        "food products groceries packaged consumer goods or everyday products",
+        "consumer products or food items prominently visible",
+    ),
+    "architecture_or_landmark": (
+        "a notable building monument church historic architecture landmark or architectural structure",
+        "architecture or a landmark as the primary visible subject",
+    ),
+    "generic_documentary_visual": (
+        "a factual documentary photograph or video showing a real place object building landscape or people",
+        "general real-world documentary visual material",
+    ),
+    "unrelated_private_content": (
+        "a private selfie family photograph pet household snapshot or unrelated personal material",
+        "private personal content unrelated to factual documentary footage",
+    ),
+}
+
 TIME_LABELS: dict[str, tuple[str, ...]] = {
     "morning": (
         "an outdoor scene in soft morning light",
@@ -340,6 +480,191 @@ class HuggingFaceClipBackendRC2:
 
         self._cleanup_memory()
         return result
+
+
+    def encode_images(
+        self,
+        images: Sequence[Any],
+    ) -> np.ndarray:
+        """Return normalized CLIP image embeddings.
+
+        RC2 V16.5:
+        Used for human-approved editorial reference similarity.
+
+        This method intentionally reuses the already loaded
+        HuggingFace CLIP model and processor. It does not create
+        a second semantic backend.
+        """
+        if not images:
+            raise ValueError(
+                "At least one image is required"
+            )
+
+        vectors: list[np.ndarray] = []
+
+        for image in images:
+
+            inputs: dict[str, Any] | None = None
+            features: Any = None
+
+            try:
+                inputs = self.processor(
+                    images=image,
+                    return_tensors="pt",
+                )
+
+                inputs = {
+                    key: value.to(self.device)
+                    if hasattr(value, "to")
+                    else value
+                    for key, value in inputs.items()
+                }
+
+                with self.torch.no_grad():
+                    features = self.model.get_image_features(
+                        pixel_values=inputs["pixel_values"],
+                    )
+
+                # transformers compatibility:
+                # depending on version get_image_features() may return
+                # either Tensor or BaseModelOutputWithPooling.
+                if not hasattr(features, "norm"):
+
+                    if (
+                        hasattr(features, "image_embeds")
+                        and features.image_embeds is not None
+                    ):
+                        features = features.image_embeds
+
+                    elif (
+                        hasattr(features, "pooler_output")
+                        and features.pooler_output is not None
+                    ):
+                        features = features.pooler_output
+
+                    elif hasattr(features, "last_hidden_state"):
+                        hidden = features.last_hidden_state
+
+                        if hidden is None:
+                            raise RuntimeError(
+                                "CLIP image features contain no usable tensor"
+                            )
+
+                        # CLIP pooled representation is the first token.
+                        features = hidden[:, 0, :]
+
+                        # If this is the vision hidden size rather than
+                        # projection dimension, apply the model projection.
+                        projection = getattr(
+                            self.model,
+                            "visual_projection",
+                            None,
+                        )
+
+                        if projection is not None:
+                            features = projection(features)
+
+                    elif isinstance(features, (tuple, list)):
+                        features = features[0]
+
+                    else:
+                        raise TypeError(
+                            "Unsupported CLIP get_image_features() "
+                            f"return type: {type(features)!r}"
+                        )
+
+                if not hasattr(features, "norm"):
+                    raise TypeError(
+                        "Resolved CLIP image features are not a Tensor: "
+                        f"{type(features)!r}"
+                    )
+
+                features = (
+                    features
+                    / features.norm(
+                        p=2,
+                        dim=-1,
+                        keepdim=True,
+                    ).clamp(min=1e-12)
+                )
+
+                vector = (
+                    features
+                    .detach()
+                    .to("cpu")
+                    .numpy()[0]
+                    .astype(np.float32)
+                )
+
+                vectors.append(vector)
+
+            finally:
+                if features is not None:
+                    del features
+
+                if inputs is not None:
+                    del inputs
+
+                self._cleanup_memory()
+
+        return np.stack(
+            vectors,
+            axis=0,
+        )
+
+
+    def image_similarity(
+        self,
+        candidate_images: Sequence[Any],
+        reference_images: Sequence[Any],
+    ) -> float:
+        """Cosine similarity between candidate and approved references.
+
+        Candidate frames are compared against human-approved reference
+        images. The strongest valid candidate/reference relationship is
+        returned as a normalized 0..1 editorial reference score.
+        """
+        if not candidate_images:
+            raise ValueError(
+                "At least one candidate image is required"
+            )
+
+        if not reference_images:
+            raise ValueError(
+                "At least one reference image is required"
+            )
+
+        candidate_vectors = self.encode_images(
+            candidate_images
+        )
+
+        reference_vectors = self.encode_images(
+            reference_images
+        )
+
+        similarities = (
+            candidate_vectors
+            @ reference_vectors.T
+        )
+
+        # CLIP cosine similarity is theoretically -1..1.
+        # Convert to 0..1 for VisualCandidatePreflightRC2.
+        best_cosine = float(
+            np.max(similarities)
+        )
+
+        normalized = (
+            best_cosine + 1.0
+        ) / 2.0
+
+        return round(
+            max(
+                0.0,
+                min(1.0, normalized),
+            ),
+            6,
+        )
+
 
     def cleanup(self) -> None:
         self._cleanup_memory()
@@ -639,9 +964,30 @@ class VisualSemanticAnalyzerRC2:
                 "Semantic result does not contain asset_id"
             )
 
+        # PHYSICAL CONTENT IDENTITY CONTRACT RC2
+        #
+        # event_type is physical observable content only.
+        # Project-specific scene_*, project_context and narrative
+        # alignment labels must never be persisted as semantic_class.
         semantic_class = str(
             payload.get("event_type", "")
         ).strip()
+
+        forbidden_story_identity = (
+            semantic_class.startswith("scene_")
+            or semantic_class in {
+                "project_context",
+                "generic_context",
+                "documentary_context",
+            }
+        )
+
+        if forbidden_story_identity:
+            raise RuntimeError(
+                "CONTENT_IDENTITY_CONTRACT_VIOLATION: "
+                f"story alignment label {semantic_class!r} "
+                "cannot be persisted as physical semantic_class"
+            )
 
         semantic_description = str(
             payload.get("description", "")
@@ -1104,10 +1450,33 @@ class VisualSemanticAnalyzerRC2:
             str(asset["media_type"]),
         )
 
-        event = self.backend.classify(
+        # ----------------------------------------------------------
+        # STORY ALIGNMENT
+        #
+        # Project-specific scene labels answer:
+        # "Which part of the current documentary does this resemble?"
+        #
+        # They MUST NOT become physical semantic identity.
+        # ----------------------------------------------------------
+        story_event = self.backend.classify(
             images,
             self.event_labels,
         )
+
+        # ----------------------------------------------------------
+        # PHYSICAL CONTENT IDENTITY
+        #
+        # Project-independent observable visual classification.
+        # This is the only classifier allowed to populate event_type
+        # and therefore assets.semantic_class.
+        # ----------------------------------------------------------
+        physical_event = self.backend.classify(
+            images,
+            PHYSICAL_CONTENT_LABELS,
+        )
+
+        event = physical_event
+
         period = self.backend.classify(
             images,
             TIME_LABELS,
@@ -1168,7 +1537,17 @@ class VisualSemanticAnalyzerRC2:
 
         evidence = {
             "backend": self.backend.name,
-            "event_scores": event.scores,
+            # Physical content evidence.
+            "event_scores": physical_event.scores,
+            "physical_content_label": physical_event.label,
+            "physical_content_confidence": physical_event.score,
+
+            # Story alignment is deliberately separate from physical
+            # content identity.
+            "story_alignment_label": story_event.label,
+            "story_alignment_confidence": story_event.score,
+            "story_alignment_scores": story_event.scores,
+
             "time_scores": period.scores,
             "topic_scores": topic.scores,
             "frames_analyzed": len(images),

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import hashlib
 
 import json
 import re
@@ -9,7 +10,252 @@ from .database import Database
 from .events import EventBus
 
 
+from .pre_edit_source_firewall_rc2 import PreEditSourceFirewallRC2
+from .canonical_visual_storage_rc1 import CanonicalVisualStorageRC1
+
 class AssignmentPolicyRC2:
+
+    def _pre_edit_source_firewall_decision(self, asset):
+        """Fail-closed physical source gate with canonical SHA identity.
+
+        Resolution:
+        1. existing path firewall;
+        2. if denied, use asset.sha256 as persistent content identity;
+        3. resolve that SHA only inside canonical APPROVED Vault roots;
+        4. require canonical firewall classification DIRECT_ALLOW.
+
+        Missing legacy paths are therefore allowed only when the DB SHA
+        proves identity with an existing canonical approved physical file.
+
+        YELLOW, REFERENCE_ONLY, HARD_DENY and unknown content remain blocked.
+        """
+        from pathlib import Path
+        import hashlib
+
+        root = None
+
+        for attr in ("root", "_root", "workspace_root", "repo_root"):
+            value = getattr(self, attr, None)
+            if value:
+                root = Path(value)
+                break
+
+        if root is None:
+            # assignment_policy_rc2.py -> core -> az_enterprise -> src -> ROOT
+            root = Path(__file__).resolve().parents[3]
+
+        project_id = (
+            getattr(self, "project_id", None)
+            or getattr(self, "_project_id", None)
+            or "film_emigration_01_south_america"
+        )
+
+        firewall = getattr(
+            self,
+            "_pre_edit_source_firewall_rc2",
+            None,
+        )
+
+        if firewall is None:
+            firewall = PreEditSourceFirewallRC2(
+                root,
+                project_id,
+            )
+            self._pre_edit_source_firewall_rc2 = firewall
+
+        # SOURCE_FIREWALL_PATH_NORMALIZATION_RC2
+        #
+        # Assets may be dicts, sqlite3.Row instances or model wrappers.
+        # _row_value() is the canonical AssignmentPolicy accessor and must
+        # be used here instead of assuming attribute access.
+        path = None
+
+        for key in (
+            "path",
+            "physical_path",
+            "file_path",
+            "local_path",
+        ):
+            try:
+                value = self._row_value(
+                    asset,
+                    key,
+                    None,
+                )
+            except Exception:
+                value = None
+
+            if value:
+                path = value
+                break
+
+        # -------------------------------------------------------------
+        # NORMAL PATH FIREWALL FIRST
+        # -------------------------------------------------------------
+
+        decision = firewall.classify_path(
+            path
+        )
+
+        if decision.get("allowed"):
+            return decision
+
+        # -------------------------------------------------------------
+        # PERSISTENT CONTENT IDENTITY FROM DB ASSET SHA
+        # -------------------------------------------------------------
+
+        asset_sha = None
+
+        if isinstance(asset, dict):
+            asset_sha = asset.get(
+                "sha256"
+            )
+        else:
+            asset_sha = getattr(
+                asset,
+                "sha256",
+                None,
+            )
+
+        asset_sha = str(
+            asset_sha or ""
+        ).strip().lower()
+
+        # Some row wrappers may not expose attributes normally.
+        if not asset_sha:
+            try:
+                asset_sha = str(
+                    self._row_value(
+                        asset,
+                        "sha256",
+                        "",
+                    )
+                    or ""
+                ).strip().lower()
+            except Exception:
+                asset_sha = ""
+
+        # Validate SHA256 format.
+        if (
+            len(asset_sha) != 64
+            or
+            any(
+                ch not in "0123456789abcdef"
+                for ch in asset_sha
+            )
+        ):
+            return decision
+
+        # -------------------------------------------------------------
+        # RESOLVE SHA ONLY AGAINST CANONICAL APPROVED PRODUCTION VAULT
+        # -------------------------------------------------------------
+
+        vault_root = (
+            root /
+            "workspace" /
+            "approved_visual_assets"
+        )
+
+        production_roots = (
+            vault_root / "01_APPROVED_PHOTOS",
+            vault_root / "02_APPROVED_VIDEOS",
+            vault_root / "03_APPROVED_GRAPHICS",
+        )
+
+        prefix = asset_sha[:16]
+
+        for production_root in production_roots:
+
+            if not production_root.is_dir():
+                continue
+
+            # Vault consolidation contract names canonical files
+            # with SHA16 prefix.  Search only matching prefix.
+            for canonical_path in production_root.rglob(
+                prefix + "__*"
+            ):
+
+                if not canonical_path.is_file():
+                    continue
+
+                # Full physical SHA verification.
+                digest = hashlib.sha256()
+
+                try:
+                    with canonical_path.open(
+                        "rb"
+                    ) as handle:
+
+                        for chunk in iter(
+                            lambda: handle.read(
+                                1024 * 1024
+                            ),
+                            b"",
+                        ):
+                            digest.update(
+                                chunk
+                            )
+
+                except Exception:
+                    continue
+
+                canonical_sha = (
+                    digest.hexdigest().lower()
+                )
+
+                if canonical_sha != asset_sha:
+                    continue
+
+                # Final authority remains the existing firewall.
+                canonical_decision = (
+                    firewall.classify_path(
+                        canonical_path
+                    )
+                )
+
+                if not canonical_decision.get(
+                    "allowed"
+                ):
+                    continue
+
+                if (
+                    str(
+                        canonical_decision.get(
+                            "classification",
+                            "",
+                        )
+                    ).upper()
+                    !=
+                    "DIRECT_ALLOW"
+                ):
+                    continue
+
+                return {
+                    **canonical_decision,
+                    "allowed": True,
+                    "classification": "DIRECT_ALLOW",
+                    "reason":
+                        "canonical_approved_db_sha_identity",
+                    "sha256":
+                        asset_sha,
+                    "legacy_db_path":
+                        str(path or ""),
+                    "canonical_physical_path":
+                        str(canonical_path),
+                }
+
+        # -------------------------------------------------------------
+        # FAIL CLOSED
+        # -------------------------------------------------------------
+
+        return decision
+
+
+    def _pre_edit_source_allowed(self, asset):
+        return bool(
+            self._pre_edit_source_firewall_decision(asset).get("allowed")
+        )
+
     """Canonical assignment decision policy.
 
     Assignment priority:
@@ -970,6 +1216,11 @@ class AssignmentPolicyRC2:
         shot: Any,
         asset: Any,
     ) -> bool:
+        # SOURCE_FIREWALL_RC2_GATE
+        _source_firewall = self._pre_edit_source_firewall_decision(asset)
+        if not _source_firewall.get("allowed", False):
+            return False
+
         """Return hard Director provenance eligibility.
 
         RC2 editorial contract:
@@ -2213,11 +2464,1325 @@ class AssignmentPolicyRC2:
         )
 
 
+
+    def _asset_country_compatible(
+        self,
+        shot: Any,
+        asset: Any,
+    ) -> bool:
+        """Hard geographic compatibility gate V2.
+
+        Rules:
+        1. Explicit country-specific shots must never receive an asset
+           explicitly identified as another South American country.
+        2. Filename/content identity has priority over directory identity.
+        3. A country-labelled directory is supporting evidence only.
+        4. Explicit foreign-place contradictions are blocked.
+        5. General/comparative shots remain open.
+        6. Unknown geography remains eligible for normal semantic scoring.
+        """
+
+        countries = {
+            "argentina": (
+                "argentina",
+                "buenos aires",
+            ),
+            "uruguay": (
+                "uruguay",
+                "montevideo",
+            ),
+            "paraguay": (
+                "paraguay",
+                "asuncion",
+                "asunci?n",
+            ),
+            "chile": (
+                "chile",
+                "santiago",
+            ),
+            "brazil": (
+                "brazil",
+                "brasil",
+                "florianopolis",
+                "florian?polis",
+            ),
+            "ecuador": (
+                "ecuador",
+                "cuenca",
+                "quito",
+            ),
+            "colombia": (
+                "colombia",
+                "medellin",
+                "medell?n",
+                "bogota",
+                "bogot?",
+            ),
+            "peru": (
+                "peru",
+                "per?",
+                "lima",
+            ),
+            "bolivia": (
+                "bolivia",
+                "la paz",
+                "santa cruz",
+            ),
+            "guyana": (
+                "guyana",
+                "georgetown",
+            ),
+            "suriname": (
+                "suriname",
+                "paramaribo",
+            ),
+            "venezuela": (
+                "venezuela",
+                "caracas",
+            ),
+        }
+
+        # High-confidence contradictions encountered in source filenames.
+        # These do NOT attempt to model every place in the world.
+        foreign_markers = (
+            "vietnam",
+            "new york",
+            "india",
+            "madrid",
+            "barcelona",
+            "london",
+            "paris",
+            "tokyo",
+            "dubai",
+        )
+
+        def normalize(value: Any) -> str:
+            return (
+                str(value or "")
+                .replace("\\", " ")
+                .replace("/", " ")
+                .replace("_", " ")
+                .lower()
+            )
+
+        def detect_country(value: Any) -> str:
+            text_value = normalize(value)
+
+            for country, markers in countries.items():
+                for marker in markers:
+                    if marker in text_value:
+                        return country
+
+            return ""
+
+        def contains_foreign_marker(value: Any) -> bool:
+            text_value = normalize(value)
+            return any(
+                marker in text_value
+                for marker in foreign_markers
+            )
+
+        # --------------------------------------------------------------
+        # SHOT COUNTRY
+        # --------------------------------------------------------------
+
+        shot_text = " | ".join(
+            str(
+                self._row_value(
+                    shot,
+                    key,
+                    "",
+                )
+                or ""
+            )
+            for key in (
+                "visual_need",
+                "title",
+                "description",
+                "semantic_class",
+                "tags",
+            )
+        )
+
+        shot_country = detect_country(
+            shot_text
+        )
+
+        if not shot_country:
+            return True
+
+        # --------------------------------------------------------------
+        # ASSET IDENTITY
+        #
+        # Filename and semantic metadata are stronger than directory.
+        # --------------------------------------------------------------
+
+        filename = str(
+            self._row_value(
+                asset,
+                "filename",
+                "",
+            )
+            or ""
+        )
+
+        semantic_class, semantic_description, _ = (
+            self._semantic_profile(asset)
+        )
+
+        category = str(
+            self._row_value(
+                asset,
+                "category",
+                "",
+            )
+            or ""
+        )
+
+        tags = str(
+            self._row_value(
+                asset,
+                "tags",
+                "",
+            )
+            or ""
+        )
+
+        identity_text = " | ".join(
+            (
+                filename,
+                semantic_class,
+                semantic_description,
+                category,
+                tags,
+            )
+        )
+
+        identity_country = detect_country(
+            identity_text
+        )
+
+        # Strongest rule:
+        # explicit filename/metadata says another SA country.
+        if (
+            identity_country
+            and identity_country != shot_country
+        ):
+            return False
+
+        # Explicit identity confirms correct country.
+        if identity_country == shot_country:
+            return True
+
+        # --------------------------------------------------------------
+        # DIRECTORY GEOGRAPHY
+        # --------------------------------------------------------------
+
+        path = str(
+            self._row_value(
+                asset,
+                "path",
+                "",
+            )
+            or ""
+        )
+
+        path_country = detect_country(
+            path
+        )
+
+        # Filename explicitly names a known foreign/non-SA place.
+        # Do not allow directory label to override it.
+        if contains_foreign_marker(filename):
+            return False
+
+        # Directory explicitly belongs to another SA country.
+        if (
+            path_country
+            and path_country != shot_country
+        ):
+            return False
+
+        # Correct country directory with no contradiction.
+        if path_country == shot_country:
+            return True
+
+        # Geography genuinely unknown.
+        # Leave decision to the remaining semantic policy.
+        return True
+
+
+
+    def _canonical_visual_storage_rc2(self):
+        """
+        Project-scoped canonical visual storage owner.
+
+        SQLite remains metadata/index only.
+        Canonical APPROVED manifests are production authority.
+        """
+        storage = getattr(
+            self,
+            "_canonical_visual_storage_instance_rc2",
+            None,
+        )
+
+        if storage is not None:
+            return storage
+
+        from pathlib import Path
+
+        project_id = str(
+            getattr(self, "project_id", "")
+            or ""
+        ).strip()
+
+        if not project_id:
+            raise RuntimeError(
+                "Canonical visual storage requires project_id"
+            )
+
+        repo_root = Path(
+            __file__
+        ).resolve().parents[3]
+
+        project_root = (
+            repo_root
+            / "workspace"
+            / "projects"
+            / project_id
+        )
+
+        storage = CanonicalVisualStorageRC1(
+            project_root
+        )
+
+        self._canonical_visual_storage_instance_rc2 = (
+            storage
+        )
+
+        return storage
+
+
+    def _canonical_render_asset_rc2(
+        self,
+        asset: Any,
+    ):
+        """
+        Resolve DB asset identity against canonical production authority.
+
+        Fail closed:
+        - no SHA;
+        - SHA absent from canonical manifest;
+        - non-render role;
+        - production/render eligibility false;
+        - rights failure;
+        - missing physical canonical file;
+        - SHA mismatch.
+        """
+        sha = str(
+            self._row_value(
+                asset,
+                "sha256",
+                "",
+            )
+            or ""
+        ).strip().lower()
+
+        if (
+            len(sha) != 64
+            or any(
+                ch not in "0123456789abcdef"
+                for ch in sha
+            )
+        ):
+            return None
+
+        cache = getattr(
+            self,
+            "_canonical_render_resolution_cache_rc2",
+            None,
+        )
+
+        if cache is None:
+            cache = {}
+            self._canonical_render_resolution_cache_rc2 = (
+                cache
+            )
+
+        if sha in cache:
+            return cache[sha]
+
+        try:
+            resolved = (
+                self
+                ._canonical_visual_storage_rc2()
+                .resolve_render_candidate(sha)
+            )
+        except Exception:
+            resolved = None
+
+        cache[sha] = resolved
+
+        return resolved
+
+
+    def _asset_production_eligible(
+        self,
+        asset: Any,
+    ) -> bool:
+        """
+        CANONICAL VISUAL STORAGE HARD GATE RC2.
+
+        Canonical APPROVED manifest identity is the sole production
+        authority.
+
+        Legacy DB category, importer state, discovery state, legacy
+        Approved Vault membership and legacy source paths cannot make
+        an asset production eligible.
+
+        SQLite remains metadata/index only.
+        """
+        return (
+            self._canonical_render_asset_rc2(
+                asset
+            )
+            is not None
+        )
+
+
+    def _visual_intent_hard_fit_rc2(
+        self,
+        shot: Any,
+        asset: Any,
+    ) -> bool:
+        """VISUAL_INTENT_HARD_FIT_RC2.
+
+        Hard semantic compatibility for strong factual visual intents.
+
+        This gate does NOT attempt to score artistic quality.
+        It prevents obviously different visual families from satisfying
+        factual narration merely because geography or generic tokens match.
+
+        MISSING is preferable to a wrong visual.
+        """
+
+        import re
+
+        def _norm(value: Any) -> str:
+            text = str(value or "").lower()
+            text = text.replace("_", " ")
+            text = text.replace("-", " ")
+            text = text.replace("\\", " ")
+            text = text.replace("/", " ")
+            return " ".join(text.split())
+
+        def _contains(text: str, terms) -> bool:
+            """Boundary-aware semantic term matching.
+
+            Prevents substring collisions such as:
+                document -> documentary
+                car      -> caracas
+
+            Multi-word phrases remain supported.
+            """
+            for term in terms:
+                term = _norm(term)
+
+                if not term:
+                    continue
+
+                pattern = (
+                    r"(?<![a-z0-9])"
+                    + re.escape(term)
+                    + r"(?![a-z0-9])"
+                )
+
+                if re.search(pattern, text):
+                    return True
+
+            return False
+
+        # ----------------------------------------------------------
+        # SHOT SEMANTIC TEXT
+        # ----------------------------------------------------------
+
+        shot_text = " | ".join(
+            _norm(
+                self._row_value(
+                    shot,
+                    key,
+                    "",
+                )
+            )
+            for key in (
+                "visual_need",
+                "story_goal",
+                "title",
+                "description",
+                "semantic_class",
+                "tags",
+                "block",
+            )
+        )
+
+        # ----------------------------------------------------------
+        # ASSET SEMANTIC CONTENT
+        # ----------------------------------------------------------
+
+        semantic_class, semantic_description, _ = (
+            self._semantic_profile(asset)
+        )
+
+        asset_text = " | ".join(
+            (
+                _norm(
+                    self._row_value(
+                        asset,
+                        "filename",
+                        "",
+                    )
+                ),
+                _norm(
+                    self._row_value(
+                        asset,
+                        "category",
+                        "",
+                    )
+                ),
+                _norm(
+                    self._row_value(
+                        asset,
+                        "tags",
+                        "",
+                    )
+                ),
+                _norm(semantic_class),
+                _norm(semantic_description),
+            )
+        )
+
+        # ----------------------------------------------------------
+        # COUNTRY RESERVATION
+        #
+        # GENERAL / COMPARATIVE shots must not consume an asset that
+        # explicitly belongs to a country unless the shot itself names
+        # that country.
+        #
+        # This protects scarce country material for the country section.
+        # ----------------------------------------------------------
+
+        country_terms = {
+            "argentina": (
+                "argentina",
+                "buenos aires",
+            ),
+            "uruguay": (
+                "uruguay",
+                "montevideo",
+            ),
+            "paraguay": (
+                "paraguay",
+                "asuncion",
+                "asunci?n",
+            ),
+            "chile": (
+                "chile",
+                "santiago",
+            ),
+            "brazil": (
+                "brazil",
+                "brasil",
+                "florianopolis",
+                "florian?polis",
+            ),
+            "ecuador": (
+                "ecuador",
+                "cuenca",
+                "quito",
+            ),
+            "colombia": (
+                "colombia",
+                "medellin",
+                "medell?n",
+                "bogota",
+                "bogot?",
+            ),
+            "peru": (
+                "peru",
+                "per?",
+                "lima",
+            ),
+            "bolivia": (
+                "bolivia",
+                "la paz",
+                "santa cruz",
+            ),
+            "guyana": (
+                "guyana",
+                "georgetown",
+            ),
+            "suriname": (
+                "suriname",
+                "paramaribo",
+            ),
+            "venezuela": (
+                "venezuela",
+                "caracas",
+            ),
+        }
+
+        def _country(text: str) -> str:
+            for country, terms in country_terms.items():
+                if _contains(
+                    text,
+                    terms,
+                ):
+                    return country
+            return ""
+
+        shot_country = _country(
+            shot_text
+        )
+
+        asset_country = _country(
+            asset_text
+        )
+
+        # A country-specific asset is reserved from a genuinely
+        # country-neutral shot.
+        if (
+            asset_country
+            and not shot_country
+        ):
+            return False
+
+        # ----------------------------------------------------------
+        # STRONG FACTUAL INTENT FAMILIES
+        # ----------------------------------------------------------
+
+        intent_contracts = (
+            (
+                "IMMIGRATION_DOCUMENTS",
+                (
+                    "immigration",
+                    "residency",
+                    "residence permit",
+                    "visa",
+                    "citizenship",
+                    "passport",
+                    "migration office",
+                    "immigration office",
+                    "government documents",
+                    "residency documents",
+                    "legal status",
+                    "??? ?? ??????????",
+                    "???",
+                    "????",
+                    "??????????",
+                    "????????",
+                    "??????",
+                    "???????",
+                    "????????",
+                ),
+                (
+                    "passport",
+                    "visa",
+                    "document",
+                    "documents",
+                    "paperwork",
+                    "immigration",
+                    "migration",
+                    "residency",
+                    "citizenship",
+                    "government office",
+                    "public office",
+                    "consulate",
+                    "embassy",
+                    "permit",
+                    "application form",
+                    "official form",
+                    "???????",
+                    "????",
+                    "????????",
+                    "??????",
+                    "????????",
+                    "??????????",
+                ),
+            ),
+
+            (
+                "EDUCATION",
+                (
+                    "education",
+                    "school",
+                    "schools",
+                    "university",
+                    "universities",
+                    "college",
+                    "classroom",
+                    "student",
+                    "students",
+                    "?????????",
+                    "????",
+                    "???????????",
+                    "???????",
+                ),
+                (
+                    "education",
+                    "school",
+                    "university",
+                    "college",
+                    "classroom",
+                    "campus",
+                    "student",
+                    "teacher",
+                    "library",
+                    "?????????",
+                    "????",
+                    "???????????",
+                    "???????",
+                ),
+            ),
+
+            (
+                "HEALTHCARE",
+                (
+                    "healthcare",
+                    "health care",
+                    "hospital",
+                    "clinic",
+                    "doctor",
+                    "medical",
+                    "medicine",
+                    "???????????",
+                    "???????",
+                    "??????",
+                    "????",
+                    "???????",
+                ),
+                (
+                    "healthcare",
+                    "health care",
+                    "hospital",
+                    "clinic",
+                    "doctor",
+                    "medical",
+                    "medicine",
+                    "pharmacy",
+                    "ambulance",
+                    "health center",
+                    "???????",
+                    "??????",
+                    "????",
+                    "???????",
+                ),
+            ),
+
+            (
+                "BANKING",
+                (
+                    "banking",
+                    "bank account",
+                    "banks",
+                    "bank ",
+                    "atm",
+                    "financial district",
+                    "??????",
+                    "????",
+                    "????",
+                    "????",
+                ),
+                (
+                    "bank",
+                    "banking",
+                    "atm",
+                    "financial",
+                    "finance",
+                    "payment",
+                    "credit card",
+                    "cash machine",
+                    "????????",
+                    "????",
+                    "??????",
+                ),
+            ),
+
+            (
+                "BUSINESS_EMPLOYMENT",
+                (
+                    "employment",
+                    "job market",
+                    "jobs",
+                    "work permit",
+                    "business",
+                    "business district",
+                    "office",
+                    "offices",
+                    "small business",
+                    "commercial life",
+                    "startup",
+                    "entrepreneur",
+                    "?????",
+                    "??????",
+                    "????",
+                    "??????????",
+                ),
+                (
+                    "business",
+                    "office",
+                    "commercial",
+                    "company",
+                    "coworking",
+                    "cowork",
+                    "workplace",
+                    "employment",
+                    "job",
+                    "shop",
+                    "store",
+                    "retail",
+                    "market",
+                    "entrepreneur",
+                    "??????",
+                    "????",
+                    "?????",
+                    "???????",
+                    "?????",
+                ),
+            ),
+
+            (
+                "TRANSPORT",
+                (
+                    "transport",
+                    "transportation",
+                    "public transit",
+                    "public transport",
+                    "metro",
+                    "subway",
+                    "bus",
+                    "traffic",
+                    "commute",
+                    "mobility",
+                    "?????????",
+                    "?????",
+                    "???????",
+                    "??????",
+                    "?????",
+                ),
+                (
+                    "transport",
+                    "transportation",
+                    "metro",
+                    "subway",
+                    "bus",
+                    "train",
+                    "tram",
+                    "station",
+                    "traffic",
+                    "road",
+                    "highway",
+                    "street traffic",
+                    "vehicle",
+                    "car",
+                    "?????????",
+                    "?????",
+                    "???????",
+                    "?????",
+                ),
+            ),
+
+            (
+                "HOUSING",
+                (
+                    "housing",
+                    "rent",
+                    "rental",
+                    "apartment",
+                    "apartments",
+                    "real estate",
+                    "property",
+                    "residential",
+                    "????",
+                    "?????",
+                    "???????",
+                    "????????",
+                ),
+                (
+                    "housing",
+                    "apartment",
+                    "residential",
+                    "real estate",
+                    "property",
+                    "house",
+                    "home",
+                    "building",
+                    "neighborhood",
+                    "interior",
+                    "????",
+                    "???????",
+                    "???",
+                    "????????",
+                ),
+            ),
+
+            (
+                "PUBLIC_SAFETY",
+                (
+                    "public safety",
+                    "safety",
+                    "crime",
+                    "police",
+                    "security",
+                    "unsafe",
+                    "safe neighborhood",
+                    "???????",
+                    "???????",
+                    "??????",
+                    "??????",
+                ),
+                (
+                    "police",
+                    "security",
+                    "public safety",
+                    "crime",
+                    "patrol",
+                    "police car",
+                    "police station",
+                    "street",
+                    "neighborhood",
+                    "urban street",
+                    "??????",
+                    "???????",
+                    "???????",
+                ),
+            ),
+
+            (
+                "COST_OF_LIVING",
+                (
+                    "cost of living",
+                    "living cost",
+                    "living costs",
+                    "monthly cost",
+                    "annual cost",
+                    "family budget",
+                    "annual budget",
+                    "monthly budget",
+                    "budget family",
+                    "????????? ?????",
+                    "?????? ?????",
+                    "???????",
+                    "????????? ??????",
+                ),
+                (
+                    "cost of living",
+                    "budget",
+                    "expenses",
+                    "prices",
+                    "price",
+                    "supermarket",
+                    "grocery",
+                    "groceries",
+                    "shopping",
+                    "market",
+                    "restaurant",
+                    "rent",
+                    "housing",
+                    "consumer",
+                    "??????",
+                    "??????",
+                    "???",
+                    "???????",
+                    "?????",
+                ),
+            ),
+        )
+
+        detected_intent = None
+        required_asset_terms = None
+
+        for (
+            intent_name,
+            shot_terms,
+            asset_terms,
+        ) in intent_contracts:
+
+            if _contains(
+                shot_text,
+                shot_terms,
+            ):
+                detected_intent = (
+                    intent_name
+                )
+                required_asset_terms = (
+                    asset_terms
+                )
+                break
+
+        # No strong factual intent:
+        # cinematic/lifestyle/city/nature/etc. remain under the
+        # existing geography + scoring architecture.
+        if detected_intent is None:
+            return True
+
+        # ----------------------------------------------------------
+        # CONTENT IDENTITY SEPARATION RC2
+        #
+        # Approval/nomination intent is not depicted content.
+        # For strong factual intents, broad tags and semantic_class
+        # cannot by themselves prove physical visual content.
+        #
+        # MISSING > WRONG VISUAL.
+        # ----------------------------------------------------------
+
+        filename_text = _norm(
+            self._row_value(asset, "filename", "")
+        )
+
+        (
+            _physical_semantic_class,
+            _physical_semantic_description,
+            _physical_semantic_confidence,
+        ) = self._semantic_profile(asset)
+
+        semantic_description_text = _norm(
+            _physical_semantic_description
+        )
+
+        physical_class_text = _norm(
+            _physical_semantic_class
+        )
+
+        physical_confidence = float(
+            _physical_semantic_confidence or 0.0
+        )
+
+        # ----------------------------------------------------------
+        # PHYSICAL CONTENT IDENTITY AUTHORITY RC2
+        #
+        # Trusted physical semantic identity is authoritative for
+        # strong factual visual roles.
+        #
+        # Filename is fallback evidence only when trusted physical
+        # identity is unavailable.
+        #
+        # MISSING > WRONG VISUAL.
+        # ----------------------------------------------------------
+
+        physical_identity_trusted = (
+            physical_confidence
+            >= self.minimum_semantic_confidence
+            and bool(
+                physical_class_text
+                or semantic_description_text
+            )
+        )
+
+        if physical_identity_trusted:
+            trusted_content_text = " | ".join(
+                part
+                for part in (
+                    physical_class_text,
+                    semantic_description_text,
+                )
+                if part
+            )
+        else:
+            trusted_content_text = filename_text
+
+        role_positive_terms = {
+            "IMMIGRATION_DOCUMENTS": (
+                "passport",
+                "visa",
+                "document",
+                "documents",
+                "paperwork",
+                "immigration",
+                "migration office",
+                "immigration office",
+                "residency document",
+                "residence permit",
+                "citizenship document",
+                "permit application",
+                "application form",
+                "official form",
+                "consulate",
+                "embassy",
+            ),
+
+            "EDUCATION": (
+                "school",
+                "university",
+                "college",
+                "classroom",
+                "campus",
+                "student",
+                "teacher",
+                "library",
+                "education",
+                "educational",
+            ),
+
+            "HEALTHCARE": (
+                "hospital",
+                "clinic",
+                "doctor",
+                "medical",
+                "medicine",
+                "pharmacy",
+                "ambulance",
+                "health center",
+                "healthcare",
+            ),
+
+            "BANKING": (
+                "bank",
+                "banking",
+                "atm",
+                "financial",
+                "finance",
+                "payment",
+                "credit card",
+                "cash machine",
+            ),
+
+            "BUSINESS_EMPLOYMENT": (
+                "business",
+                "office",
+                "commercial",
+                "company",
+                "coworking",
+                "workplace",
+                "employment",
+                "job",
+                "shop",
+                "store",
+                "retail",
+                "market",
+                "entrepreneur",
+            ),
+
+            "TRANSPORT": (
+                "transport",
+                "metro",
+                "subway",
+                "bus",
+                "train",
+                "tram",
+                "station",
+                "traffic",
+                "road",
+                "highway",
+                "vehicle",
+                "car",
+            ),
+
+            "HOUSING": (
+                "housing",
+                "apartment",
+                "apartments",
+                "residential",
+                "real estate",
+                "property",
+                "house",
+                "home",
+                "neighborhood",
+                "neighbourhood",
+                "interior",
+                "rental",
+                "rent",
+            ),
+
+            "PUBLIC_SAFETY": (
+                "police",
+                "security",
+                "public safety",
+                "crime",
+                "patrol",
+                "police car",
+                "police station",
+            ),
+
+            "COST_OF_LIVING": (
+                "cost of living",
+                "budget",
+                "expenses",
+                "prices",
+                "price",
+                "supermarket",
+                "grocery",
+                "groceries",
+                "shopping",
+                "market",
+                "restaurant",
+                "consumer",
+                "rent",
+            ),
+        }
+
+        positive_terms = role_positive_terms.get(
+            detected_intent
+        )
+
+        if not positive_terms:
+            return False
+
+        # ----------------------------------------------------------
+        # PHYSICAL_INTENT_COMPATIBILITY_RC2
+        #
+        # Narrative intent and depicted physical content are separate
+        # semantic dimensions.
+        #
+        # When a trusted physical identity exists, compatibility is
+        # decided from the observable physical class rather than by
+        # requiring the class/description to repeat narrative words.
+        #
+        # Filename/lexical evidence remains the fallback only when
+        # trusted physical identity is unavailable.
+        #
+        # This mapping is intentionally conservative:
+        # MISSING remains preferable to an obviously wrong visual.
+        # ----------------------------------------------------------
+
+        physical_intent_compatibility = {
+            "IMMIGRATION_DOCUMENTS": {
+                "passport_or_identity_document",
+                "government_or_public_building",
+                "document_or_paperwork",
+            },
+
+            "EDUCATION": {
+                "school_or_education_facility",
+            },
+
+            "HEALTHCARE": {
+                "hospital_or_healthcare_facility",
+            },
+
+            "BANKING": {
+                "bank_or_financial_service",
+            },
+
+            "BUSINESS_EMPLOYMENT": {
+                "office_or_workplace",
+                "city_street",
+                "city_skyline",
+                "public_square_or_plaza",
+                "retail_or_commercial_street",
+                "industrial_or_infrastructure",
+                "computer_or_digital_device",
+            },
+
+            "TRANSPORT": {
+                "city_street",
+                "public_transport",
+                "road_traffic",
+                "airport_or_air_travel",
+                "port_or_maritime_transport",
+            },
+
+            "HOUSING": {
+                "residential_building",
+                "residential_interior",
+                "city_street",
+                "city_skyline",
+            },
+
+            "PUBLIC_SAFETY": {
+                "city_street",
+                "public_square_or_plaza",
+                "people_crowd",
+            },
+
+            "COST_OF_LIVING": {
+                "supermarket_or_grocery_store",
+                "restaurant_or_cafe",
+                "residential_building",
+                "residential_interior",
+                "city_street",
+                "city_skyline",
+                "public_square_or_plaza",
+                "retail_or_commercial_street",
+                "food_or_consumer_goods",
+            },
+        }
+
+        if physical_identity_trusted:
+
+            allowed_physical_classes = (
+                physical_intent_compatibility.get(
+                    detected_intent,
+                    set(),
+                )
+            )
+
+            normalized_physical_class = (
+                str(
+                    _physical_semantic_class
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
+
+            if (
+                normalized_physical_class
+                not in allowed_physical_classes
+            ):
+                return False
+
+        else:
+
+            if not _contains(
+                trusted_content_text,
+                positive_terms,
+            ):
+                return False
+
+        if detected_intent == "HOUSING":
+            institutional_terms = (
+                "government building",
+                "government",
+                "ministry",
+                "parliament",
+                "city hall",
+                "public building",
+                "palace",
+            )
+
+            if _contains(
+                trusted_content_text,
+                institutional_terms,
+            ):
+                return False
+
+        return True
+
     def _asset_fits_shot(
         self,
         shot: Any,
         asset: Any,
     ) -> bool:
+        # GRAPHIC_FACT_LOCK_RC2_COUNTRY_BUDGET
+        #
+        # Country budget cards are fact-specific graphics.
+        # Generic automatic assignment is forbidden until exact
+        # narration fact windows are explicitly mapped.
+        try:
+            _graphic_category = str(
+                self._row_value(
+                    asset,
+                    "category",
+                    "",
+                )
+                or ""
+            ).strip().lower()
+        except Exception:
+            _graphic_category = ""
+
+        if _graphic_category == "approved_graphic":
+            return False
+
         """Return True when the asset is renderable for visual coverage.
 
         RC2 editorial contract:
@@ -2228,6 +3793,23 @@ class AssignmentPolicyRC2:
 
         Videos must still have a positive known duration.
         """
+        # HUMAN APPROVAL HARD GATE RC2
+        if not self._asset_production_eligible(asset):
+            return False
+
+        if not self._asset_country_compatible(
+            shot,
+            asset,
+        ):
+            return False
+
+        # VISUAL_INTENT_HARD_FIT_RC2_GATE
+        if not self._visual_intent_hard_fit_rc2(
+            shot,
+            asset,
+        ):
+            return False
+
         media_type = str(
             self._row_value(
                 asset,
@@ -2446,7 +4028,7 @@ class AssignmentPolicyRC2:
         if shot_emotion and shot_emotion == asset_emotion:
             score += 0.12
 
-        if self.usage[str(asset["id"])] >= self._max_use(asset):
+        if self.usage.get(str(asset["id"]), 0) >= self._max_use(asset):
             score -= 1.0
 
         if asset["duplicate_of"]:
